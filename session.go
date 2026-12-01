@@ -26,12 +26,17 @@ type Outbound interface {
 
 type Config struct {
 	// Link must support idempotent Close, which must interrupt blocked device I/O.
+	// It may implement LinkFailure() <-chan error to report a terminal I/O failure.
 	Link     stack.LinkEndpoint
 	Outbound Outbound
 	// DeferredTCP defaults to waiting for the outbound before sending SYN-ACK.
 	// Set Disabled for local-first handshakes. Start supplies the session context.
 	DeferredTCP *core.DeferredTCPConfig
 	RejectIPv6  bool
+	// MaxUDPFlows limits simultaneous UDP flows, including pending dials and
+	// custom ServeUDP handlers. Zero uses DefaultMaxUDPFlows. Negative values are invalid.
+	MaxUDPFlows     int
+	udpIdleTimeouts udpIdleTimeouts
 
 	// Optional synchronous flow handlers. They run in separate goroutines.
 	// The session closes the supplied connections on return or shutdown.
@@ -43,20 +48,23 @@ type Config struct {
 }
 
 type Session struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	link     stack.LinkEndpoint
-	stack    *core.Engine
-	serveTCP func(context.Context, adapter.TCPConn, net.Conn) error
-	serveUDP func(context.Context, adapter.UDPConn, Outbound) error
-	onError  func(error)
+	linkFailure chan error
+	ctx         context.Context
+	cancel      context.CancelFunc
+	link        stack.LinkEndpoint
+	stack       *core.Engine
+	serveTCP    func(context.Context, adapter.TCPConn, net.Conn) error
+	serveUDP    func(context.Context, adapter.UDPConn, Outbound) error
+	onError     func(error)
 
-	mu       sync.Mutex
-	outbound Outbound
-	closing  bool
-	workers  sync.WaitGroup
-	once     sync.Once
-	closeErr error
+	mu          sync.Mutex
+	outbound    Outbound
+	closing     bool
+	workers     sync.WaitGroup
+	maxUDPFlows int
+	udpStats    UDPStats
+	once        sync.Once
+	closeErr    error
 }
 
 // Start attaches a link. On success the session owns the link until Close.
@@ -68,8 +76,16 @@ func Start(parent context.Context, c Config) (*Session, error) {
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(parent)
+	if c.MaxUDPFlows < 0 {
+		return nil, errors.New("flowrelay: MaxUDPFlows must be nonnegative")
+	}
+	// ForwardUDP also sees this session's policy when invoked by a custom handler.
+	ctx, cancel := context.WithCancel(context.WithValue(parent, udpIdleTimeoutsKey{}, c.udpIdleTimeouts))
 	s := &Session{ctx: ctx, cancel: cancel, link: c.Link, outbound: c.Outbound, serveTCP: c.ServeTCP, serveUDP: c.ServeUDP, onError: c.OnError}
+	s.maxUDPFlows = c.MaxUDPFlows
+	if s.maxUDPFlows == 0 {
+		s.maxUDPFlows = DefaultMaxUDPFlows
+	}
 	if s.serveTCP == nil {
 		s.serveTCP = func(ctx context.Context, g adapter.TCPConn, r net.Conn) error { return RelayTCP(ctx, g, r) }
 	}
@@ -88,8 +104,30 @@ func Start(parent context.Context, c Config) (*Session, error) {
 		return nil, err
 	}
 	s.stack = st
-	go func() { <-ctx.Done(); s.Close() }()
+	s.linkFailure = make(chan error, 1)
+	go s.watchLink()
 	return s, nil
+}
+
+// LinkFailure delivers at most one terminal device error to the session owner.
+// The channel closes when shutdown starts. Intentional shutdown sends no error.
+// The owner decides when to close or replace the failed session.
+func (s *Session) LinkFailure() <-chan error { return s.linkFailure }
+
+func (s *Session) watchLink() {
+	if link, ok := s.link.(interface{ LinkFailure() <-chan error }); ok {
+		select {
+		case err := <-link.LinkFailure():
+			s.mu.Lock()
+			if err != nil && !s.closing && s.ctx.Err() == nil {
+				s.linkFailure <- err
+			}
+			s.mu.Unlock()
+		case <-s.ctx.Done():
+		}
+	}
+	<-s.ctx.Done()
+	s.Close()
 }
 
 // SetOutbound atomically changes future dials. Existing connections, in-flight
@@ -193,13 +231,13 @@ func (s *Session) runTCP(guest adapter.TCPConn, remote net.Conn) {
 
 // HandleUDP hands the association to its selected outbound for its full lifetime.
 func (s *Session) HandleUDP(guest adapter.UDPConn) {
-	out, ok := s.begin()
+	out, ok := s.beginUDP()
 	if !ok {
 		guest.Close()
 		return
 	}
 	go func() {
-		defer s.workers.Done()
+		defer s.endUDP()
 		defer guest.Close()
 		stop := context.AfterFunc(s.ctx, func() { guest.Close() })
 		defer stop()
@@ -218,6 +256,7 @@ func (s *Session) CloseWithReset(flush func() error) error {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closing = true
+		close(s.linkFailure)
 		s.mu.Unlock()
 		if flush != nil {
 			s.closeErr = flush()

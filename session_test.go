@@ -44,9 +44,15 @@ func deliver(frame *stack.PacketBuffer, nic *channel.Endpoint) {
 
 func newGuest(t *testing.T, out flowrelay.Outbound) *guestNetwork {
 	t.Helper()
+	return newGuestConfigured(t, flowrelay.Config{Outbound: out, DeferredTCP: &core.DeferredTCPConfig{}})
+}
+
+func newGuestConfigured(t *testing.T, cfg flowrelay.Config) *guestNetwork {
+	t.Helper()
 	n := &guestNetwork{ingress: channel.New(256, 1500, ""), egress: channel.New(256, 1500, "")}
 	var err error
-	n.session, err = flowrelay.Start(context.Background(), flowrelay.Config{Link: n.egress, Outbound: out, DeferredTCP: &core.DeferredTCPConfig{}})
+	cfg.Link = n.egress
+	n.session, err = flowrelay.Start(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +84,12 @@ func newGuest(t *testing.T, out flowrelay.Outbound) *guestNetwork {
 
 func (n *guestNetwork) dial(t *testing.T, stream bool) net.Conn {
 	t.Helper()
-	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 3}), Port: 443}
+	return n.dialPort(t, stream, 443)
+}
+
+func (n *guestNetwork) dialPort(t *testing.T, stream bool, port uint16) net.Conn {
+	t.Helper()
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 3}), Port: port}
 	if stream {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

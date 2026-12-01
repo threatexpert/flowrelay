@@ -53,7 +53,9 @@ var datagrams = sync.Pool{New: func() any { return new([65535]byte) }}
 // ForwardUDP opens one association for one guest tuple. Reads from either
 // direction keep both sides alive; only replies from the original target may
 // be sent to the guest. The caller owns guest and this function owns the
-// association. Canceling ctx interrupts blocked I/O.
+// association. The default idle timeout is one minute. When invoked with the
+// ServeUDP context, the session's per-port overrides apply. Canceling ctx
+// interrupts blocked I/O.
 func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error {
 	src, dst := addresses(guest.ID())
 	remote, err := out.DialUDP(ctx, src, dst)
@@ -69,8 +71,17 @@ func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error 
 	defer remote.Close()
 	stop := context.AfterFunc(ctx, func() { guest.Close(); remote.Close() })
 	defer stop()
+	idleTimeout := time.Minute
+	overrides, _ := ctx.Value(udpIdleTimeoutsKey{}).(udpIdleTimeouts)
+	if idle := overrides[dst.Port()]; idle > 0 {
+		idleTimeout = idle
+	}
+	// An earlier refresh must never overwrite a deadline from the other pump.
+	var refreshMu sync.Mutex
 	refresh := func() {
-		deadline := time.Now().Add(time.Minute)
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+		deadline := time.Now().Add(idleTimeout)
 		_ = guest.SetDeadline(deadline)
 		_ = remote.SetDeadline(deadline)
 	}

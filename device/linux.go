@@ -23,6 +23,7 @@ import (
 // nonblocking descriptor with Go's poller and guards syscalls against Close.
 type fdDevice struct {
 	*channel.Endpoint
+	linkStatus
 	file    *os.File
 	raw     syscall.RawConn
 	mu      sync.Mutex
@@ -103,7 +104,7 @@ func takeFD(fd int, name string, mtu uint32) (Device, error) {
 	// fd is a validated non-negative descriptor. SyscallConn on a non-nil
 	// os.File returns a poller handle; it never takes another fd reference.
 	raw, _ := f.SyscallConn()
-	return &fdDevice{Endpoint: channel.New(0, mtu, ""), file: f, raw: raw}, nil
+	return &fdDevice{Endpoint: channel.New(0, mtu, ""), linkStatus: newLinkStatus(), file: f, raw: raw}, nil
 }
 
 func (d *fdDevice) Name() string { return d.file.Name() }
@@ -139,6 +140,11 @@ func (d *fdDevice) receive() {
 		if err != nil || n == 0 || n > mtu {
 			v.Release()
 			if err != nil {
+				if transientIO(err) {
+					waitForReadRetry(err)
+					continue
+				}
+				d.finish(fmt.Errorf("read TUN %q: %w", d.Name(), err))
 				return
 			}
 			continue
@@ -181,7 +187,13 @@ func (d *fdDevice) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) 
 			}
 		})
 		switch {
-		case controlErr != nil, errors.Is(writeErr, unix.EBADF):
+		case controlErr != nil:
+			d.finish(fmt.Errorf("write TUN %q: %w", d.Name(), controlErr))
+			return i, &tcpip.ErrClosedForSend{}
+		case errors.Is(writeErr, unix.EBADF), errors.Is(writeErr, unix.EBADFD),
+			errors.Is(writeErr, unix.ENODEV), errors.Is(writeErr, unix.ENXIO),
+			errors.Is(writeErr, unix.EIO), errors.Is(writeErr, unix.EPIPE):
+			d.finish(fmt.Errorf("write TUN %q: %w", d.Name(), writeErr))
 			return i, &tcpip.ErrClosedForSend{}
 		case errors.Is(writeErr, unix.EAGAIN), errors.Is(writeErr, unix.ENOBUFS):
 			return i, &tcpip.ErrNoBufferSpace{}
@@ -199,6 +211,7 @@ func (d *fdDevice) Close() {
 		return
 	}
 	d.closed = true
+	d.finish(nil)
 	d.Endpoint.Attach(nil)
 	_ = d.file.Close()
 	d.Endpoint.Close()

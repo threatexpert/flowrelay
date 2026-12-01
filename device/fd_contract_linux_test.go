@@ -273,6 +273,11 @@ func TestDescriptorCloseWhileOutputFull(t *testing.T) {
 	case <-time.After(fdTestTimeout):
 		t.Fatal("write blocked on full output queue")
 	}
+	select {
+	case err := <-dev.(*fdDevice).LinkFailure():
+		t.Fatalf("output congestion signaled link failure: %v", err)
+	default:
+	}
 	closeDevice(t, dev)
 	if err := until(t, done, "writer to observe close"); err != nil {
 		t.Fatal(err)

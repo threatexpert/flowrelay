@@ -37,6 +37,8 @@ func startVPN(ctx context.Context, dev, proxy string, rejectIPv6 bool) (*flowrel
 
 停止时调用 `session.Close()` 等待资源释放。Windows 使用和应用同架构的 Wintun DLL。macOS 可通过设备的 `Name()` 取得实际 utun 名称。Linux 可用 `tun://gonc0`。接口地址、系统路由、DNS、权限与断线保护由宿主应用配置。
 
+使用内置 TUN 设备时，宿主可以监听 `session.LinkFailure()`。设备读写永久失败时该通道送出一次错误，宿主可以提示用户重新连接。正常关闭会关闭通道，接收时应检查 `ok`。设备故障后仍由宿主调用 `Close()` 并处理系统路由。
+
 ### Android VpnService
 
 Java 将 `ParcelFileDescriptor.getFd()` 返回的编号传给 Go，并保证 `OpenBorrowedFD` 返回前这个描述符一直打开。Go 在调用内复制描述符。复制件与原件共享非阻塞状态，运行期间由 Go 读写 TUN。Java 继续通过 `ParcelFileDescriptor.close()` 关闭原件。以下示例接收已配置好的出口。
@@ -68,6 +70,16 @@ func startAndroidVPN(ctx context.Context, fd int, out flowrelay.Outbound) (*flow
 - 自定义出口实现 `flowrelay.Outbound`。源和目标均为客机原始地址。TCP 拨号在上游真正就绪后返回；两种拨号都需响应 context 取消。成功返回的连接由 session 接管。
 - 对于 VMware 网关，可将 gVisor `channel.Endpoint` 作为 Link，继续由应用处理以太网、ARP、DHCP、FakeIP、DNS、HTTP CONNECT 和加密出口。通过 Config.ServeTCP / ServeUDP 可接管已建立的流，使用 `RelayTCP` / `ForwardUDP` 走默认转发。回调应在流处理结束时返回；连接级强制断开使用当次 `guest.Abort`。
 - 给某台 VM 更换整个出口时，先准备好新实例，暂停这台 VM 的入包并停止旧链路的常规发送，再调用旧实例的 `CloseWithReset(flush)`。flush 把队列里的包实际写回虚拟网卡，确保客机收到旧连接的 RST。正常切换应在旧实例的父 context 取消前执行。租约和 FakeIP 表由 VM 会话持有，可以跨实例保留。
+
+### UDP 容量与诊断
+
+每个 Session 默认最多同时接纳 1024 条 UDP 流，可在启动时设置 `Config.MaxUDPFlows`。零值选择默认值，负值会使启动失败。额度包括正在建立上游关联的流，也适用于自定义 `ServeUDP`。达到上限时已有流继续转发，新流可在名额释放后重试。`session.UDPStats()` 返回当前占用 `Current`、历史峰值 `Peak` 和因满额拒绝的累计次数 `Rejected`。同一源地址、源端口、目标地址和目标端口上的后续 UDP 数据报可复用现有流。
+
+产品可在 `ServeUDP` 中为单条流创建子 context，再把它传给 `ForwardUDP`。主动取消这个 context 会结束该流的转发。`ServeUDP` 返回并完成流清理后，名额可供新流使用。客户机仅关闭自己的 UDP socket 时，TUN 侧通常没有可以据此立即回收的协议通知。 同样，FlowRelay 空闲回收时，内置转发会解除两端的阻塞 I/O，`ForwardUDP` 正常返回 `nil`。客机应用自己的 UDP 读取仍由它设置的 deadline 控制。
+
+`ForwardUDP` 从上游 UDP 关联建立成功时开始计时，所有目的端口默认双向空闲 60 秒后回收。任一方向成功转发数据报都会续期。应用可在启动前调用 `cfg.SetUDPIdleTimeout(port, duration)` 覆盖指定目的端口的空闲时间。传零恢复默认值，负数返回错误。每个 Session 保留自己的设置。直接接管 UDP 收发的自定义处理器管理自己的空闲时间；将收到的 context 传给 `ForwardUDP` 可以使用当前 Session 的策略。
+
+透明 IPv4 Echo 请求可能由本地协议栈应答。验证代理出口时应通过该出口进行实际的 TCP 或 UDP 请求。
 
 ## 验证
 

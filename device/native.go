@@ -4,8 +4,11 @@ package device
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sync"
+	"syscall"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -16,6 +19,7 @@ import (
 
 type nativeDevice struct {
 	*channel.Endpoint
+	linkStatus
 	tun    tun.Device
 	name   string
 	mtu    int
@@ -59,8 +63,8 @@ func newNativeDevice(t tun.Device) (*nativeDevice, error) {
 		return nil, fmt.Errorf("read TUN name: %w", err)
 	}
 	return &nativeDevice{
-		Endpoint: channel.New(1024, uint32(mtu), ""),
-		tun:      t, name: name, mtu: mtu,
+		Endpoint: channel.New(1024, uint32(mtu), ""), linkStatus: newLinkStatus(),
+		tun: t, name: name, mtu: mtu,
 	}, nil
 }
 
@@ -110,6 +114,11 @@ func (d *nativeDevice) readLoop() {
 		packets[0] = nil
 		if err != nil {
 			v.Release()
+			if transientNativeIO(err) {
+				waitForReadRetry(err)
+				continue
+			}
+			d.finish(fmt.Errorf("read TUN %q: %w", d.name, err))
 			return
 		}
 		if n == 0 || sizes[0] < 1 || sizes[0] > d.mtu {
@@ -149,7 +158,20 @@ func (d *nativeDevice) writeLoop(ctx context.Context) {
 		pkt.DecRef()
 		if len(data) > nativeOffset {
 			packets[0] = data
-			_, _ = d.tun.Write(packets, nativeOffset)
+			n, err := d.tun.Write(packets, nativeOffset)
+			if err == nil && n != 1 {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				// Congestion and an unsupported individual datagram do not
+				// make subsequent packets unusable.
+				if transientNativeIO(err) || errors.Is(err, syscall.EMSGSIZE) ||
+					errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EINVAL) {
+					continue
+				}
+				d.finish(fmt.Errorf("write TUN %q: %w", d.name, err))
+				return
+			}
 		}
 	}
 }
@@ -163,6 +185,7 @@ func (d *nativeDevice) Close() {
 		return
 	}
 	d.closed = true
+	d.finish(nil)
 	d.Endpoint.Attach(nil)
 	if d.cancel != nil {
 		d.cancel()
