@@ -11,7 +11,6 @@ import (
     "context"
 
     "github.com/threatexpert/flowrelay"
-    "github.com/threatexpert/flowrelay/core"
     "github.com/threatexpert/flowrelay/device"
     "github.com/threatexpert/flowrelay/socks5"
 )
@@ -27,7 +26,6 @@ func startVPN(ctx context.Context, dev, proxy string, rejectIPv6 bool) (*flowrel
     }
     session, err := flowrelay.Start(ctx, flowrelay.Config{
         Link: link, Outbound: out,
-        DeferredTCP: &core.DeferredTCPConfig{},
         RejectIPv6: rejectIPv6,
     })
     if err != nil {
@@ -51,7 +49,6 @@ func startAndroidVPN(ctx context.Context, fd int, out flowrelay.Outbound) (*flow
     }
     session, err := flowrelay.Start(ctx, flowrelay.Config{
         Link: link, Outbound: out,
-        DeferredTCP: &core.DeferredTCPConfig{},
     })
     if err != nil {
         link.Close()
@@ -65,8 +62,8 @@ func startAndroidVPN(ctx context.Context, fd int, out flowrelay.Outbound) (*flow
 ## 上游与转发
 
 - 内置 SOCKS5 出口支持用户名密码、IPv4/IPv6 TCP CONNECT 和 UDP ASSOCIATE。默认连接代理为 5 秒，命令握手另有 21 秒，调用方更短的 deadline 优先。UDP 控制 TCP 结束会关闭 UDP 关联。为了让卡住的关联可以结束，新库也为 UDP 协商设置了握手期限。
-- 配置 `DeferredTCP` 会等待上游确认后再向客户机发送 SYN-ACK。上游失败回 RST，单实例最多 2048 个在途请求。相同四元组和初始序列号的失败 SYN 共用 30 秒、4096 项的 FIFO 缓存。nil 保留本地先握手的模式。
-- `RejectIPv6` 独立控制 IPv6 TCP/UDP 本地拒绝。策略在 IPv6 扩展头及重组处理后生效，使用 gVisor 的 RST 和 ICMPv6 拒绝回复。
+- 默认等待上游连接成功后再向客户机发送 SYN-ACK。上游失败回 RST，单实例最多 2048 个在途请求。相同四元组和初始序列号的失败 SYN 共用 30 秒、4096 项的 FIFO 缓存。省略 `DeferredTCP` 或传空配置都会开启延迟握手。要显式切回本地先握手，设置 `DeferredTCP: &core.DeferredTCPConfig{Disabled: true}`。直接使用 `core.Open` 的处理器在默认模式下须实现 `adapter.TCPConnector`。
+- `RejectIPv6` 默认为 `false`，独立控制 IPv6 TCP/UDP 本地拒绝。策略在 IPv6 扩展头及重组处理后生效，使用 gVisor 的 RST 和 ICMPv6 拒绝回复。
 - `socks5.New` 验证地址后可传给 `session.SetOutbound`。已有 TCP、UDP 关联、在途拨号及失败缓存保持原状。应用自行协调 DNS 出口切换与失败回滚。
 - 自定义出口实现 `flowrelay.Outbound`。源和目标均为客机原始地址。TCP 拨号在上游真正就绪后返回；两种拨号都需响应 context 取消。成功返回的连接由 session 接管。
 - 对于 VMware 网关，可将 gVisor `channel.Endpoint` 作为 Link，继续由应用处理以太网、ARP、DHCP、FakeIP、DNS、HTTP CONNECT 和加密出口。通过 Config.ServeTCP / ServeUDP 可接管已建立的流，使用 `RelayTCP` / `ForwardUDP` 走默认转发。回调应在流处理结束时返回；连接级强制断开使用当次 `guest.Abort`。

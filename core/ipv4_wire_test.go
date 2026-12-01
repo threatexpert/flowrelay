@@ -54,7 +54,7 @@ func ipv4Reply(t *testing.T, link *channel.Endpoint, protocol byte) []byte {
 
 func TestIPv4TransparentEcho(t *testing.T) {
 	link := channel.New(8, 1500, "")
-	engine, err := core.Open(&core.Config{LinkEndpoint: link, TransportHandler: make(ipv4Flows, 1)})
+	engine, err := core.Open(&core.Config{LinkEndpoint: link, DeferredTCP: &core.DeferredTCPConfig{Disabled: true}, TransportHandler: make(ipv4Flows, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestIPv4TransparentEcho(t *testing.T) {
 func TestUDPGuestAssociationOnWire(t *testing.T) {
 	link := channel.New(8, 1500, "")
 	flows := make(ipv4Flows, 4)
-	engine, err := core.Open(&core.Config{LinkEndpoint: link, TransportHandler: flows})
+	engine, err := core.Open(&core.Config{LinkEndpoint: link, DeferredTCP: &core.DeferredTCPConfig{Disabled: true}, TransportHandler: flows})
 	if err != nil {
 		t.Fatal(err)
 	}

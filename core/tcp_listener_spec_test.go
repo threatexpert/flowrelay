@@ -194,7 +194,7 @@ func TestSYNACKWaitsForUpstreamDial(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	})
-	e, err := Open(&Config{LinkEndpoint: link, DeferredTCP: &DeferredTCPConfig{}, TransportHandler: dial})
+	e, err := Open(&Config{LinkEndpoint: link, TransportHandler: dial})
 	if err != nil {
 		t.Fatal(err)
 	}

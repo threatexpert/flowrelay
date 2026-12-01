@@ -110,7 +110,7 @@ func TestIPv6TransportRejectionOnWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			link := channel.New(8, 1500, "")
 			handler := new(v6Handler)
-			engine, err := core.Open(&core.Config{LinkEndpoint: link, TransportHandler: handler, RejectIPv6: true})
+			engine, err := core.Open(&core.Config{LinkEndpoint: link, DeferredTCP: &core.DeferredTCPConfig{Disabled: true}, TransportHandler: handler, RejectIPv6: true})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -24,7 +24,9 @@ import (
 type Config struct {
 	LinkEndpoint     stack.LinkEndpoint
 	TransportHandler adapter.TransportHandler
-	// DeferredTCP enables remote-first TCP. Nil selects local-first handshakes.
+	// DeferredTCP defaults to waiting for an upstream connection and requires
+	// a TransportHandler implementing adapter.TCPConnector. Set Disabled to
+	// use local-first handshakes with a plain TransportHandler.
 	DeferredTCP *DeferredTCPConfig
 	// RejectIPv6 rejects IPv6 TCP with RST and UDP with ICMP administratively
 	// prohibited after extension processing and reassembly, before any outbound dial.
@@ -102,17 +104,16 @@ func Open(cfg *Config) (_ *Engine, err error) {
 	if cfg == nil || cfg.LinkEndpoint == nil || cfg.TransportHandler == nil {
 		return nil, errors.New("flowrelay: link and transport handler are required")
 	}
-	var deferred DeferredTCPConfig
+	deferred, err := cfg.DeferredTCP.settings()
+	if err != nil {
+		return nil, err
+	}
 	var connector adapter.TCPConnector
-	if cfg.DeferredTCP != nil {
+	if !deferred.Disabled {
 		var ok bool
 		connector, ok = cfg.TransportHandler.(adapter.TCPConnector)
 		if !ok {
-			return nil, errors.New("flowrelay: deferred TCP requires TCPConnector")
-		}
-		deferred, err = cfg.DeferredTCP.settings()
-		if err != nil {
-			return nil, err
+			return nil, errors.New("flowrelay: deferred TCP requires a TCPConnector; set DeferredTCP.Disabled for local-first handshakes")
 		}
 	}
 	s := stack.New(stack.Options{

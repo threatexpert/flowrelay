@@ -28,8 +28,8 @@ type Config struct {
 	// Link must support idempotent Close, which must interrupt blocked device I/O.
 	Link     stack.LinkEndpoint
 	Outbound Outbound
-	// nil selects early TCP handshakes. A non-nil policy selects remote-first
-	// handshakes. Start supplies the session lifetime for DeferredTCP.Context.
+	// DeferredTCP defaults to waiting for the outbound before sending SYN-ACK.
+	// Set Disabled for local-first handshakes. Start supplies the session context.
 	DeferredTCP *core.DeferredTCPConfig
 	RejectIPv6  bool
 
@@ -76,12 +76,12 @@ func Start(parent context.Context, c Config) (*Session, error) {
 	if s.serveUDP == nil {
 		s.serveUDP = ForwardUDP
 	}
-	cfg := core.Config{LinkEndpoint: c.Link, TransportHandler: s, RejectIPv6: c.RejectIPv6}
+	var policy core.DeferredTCPConfig
 	if c.DeferredTCP != nil {
-		d := *c.DeferredTCP
-		d.Context = ctx
-		cfg.DeferredTCP = &d
+		policy = *c.DeferredTCP
 	}
+	policy.Context = ctx
+	cfg := core.Config{LinkEndpoint: c.Link, TransportHandler: s, RejectIPv6: c.RejectIPv6, DeferredTCP: &policy}
 	st, err := core.Open(&cfg)
 	if err != nil {
 		cancel()
