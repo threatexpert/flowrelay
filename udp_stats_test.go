@@ -163,153 +163,48 @@ func TestNegativeMaxUDPFlows(t *testing.T) {
 	}
 }
 
-type shortDeadlineGuest struct {
-	adapter.UDPConn
-	first time.Duration
-	once  sync.Once
-}
-
-// Record the real forwarding policy, but expire the test endpoint promptly.
-func (g *shortDeadlineGuest) SetDeadline(deadline time.Time) error {
-	g.once.Do(func() { g.first = time.Until(deadline) })
-	return g.UDPConn.SetDeadline(time.Now().Add(50 * time.Millisecond))
-}
-
 func TestUDPIdleExpiryReleasesSlot(t *testing.T) {
 	proxy, err := socks5.New(socksEndpoint(t, 'D'))
 	if err != nil {
 		t.Fatal(err)
 	}
-	type result struct {
-		first time.Duration
-		err   error
-	}
-	done := make(chan result, 1)
-	cfg := flowrelay.Config{
-		Outbound: proxy, MaxUDPFlows: 1,
-		ServeUDP: func(ctx context.Context, g adapter.UDPConn, out flowrelay.Outbound) error {
-			wrapped := &shortDeadlineGuest{UDPConn: g}
-			err := flowrelay.ForwardUDP(ctx, wrapped, out)
-			done <- result{wrapped.first, err}
-			return err
-		},
-	}
-	standard := newGuestConfigured(t, cfg)
-	set := func(port uint16, idle time.Duration) {
-		t.Helper()
-		if err := cfg.SetUDPIdleTimeout(port, idle); err != nil {
-			t.Fatal(err)
-		}
-	}
-	set(53, 15*time.Second)
-	dns := newGuestConfigured(t, cfg)
-	set(443, 9*time.Second)
-	set(53, 0)
-	if err := cfg.SetUDPIdleTimeout(443, -time.Second); err == nil {
-		t.Fatal("negative timeout accepted")
-	}
-	other := newGuestConfigured(t, cfg)
-	for _, tc := range []struct {
-		n    *guestNetwork
-		port uint16
-		idle time.Duration
-	}{
-		{standard, 53, time.Minute},
-		{dns, 53, 15 * time.Second},
-		{dns, 443, time.Minute},
-		{other, 53, time.Minute},
-		{other, 443, 9 * time.Second},
-	} {
-		c := tc.n.dialPort(t, false, tc.port)
-		if _, err := c.Write([]byte{0}); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case r := <-done:
-			if r.err != nil || r.first < tc.idle-time.Second || r.first > tc.idle {
-				t.Fatalf("port %d: first deadline in %v, error %v; want %v idle expiry", tc.port, r.first, r.err, tc.idle)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("port %d: idle flow did not exit", tc.port)
-		}
-		awaitUDPStats(t, tc.n.session, flowrelay.UDPStats{Peak: 1})
-	}
-}
-
-type pauseRefreshOutbound struct {
-	flowrelay.Outbound
-	blocked chan struct{}
-	resume  chan struct{}
-	applied chan time.Time
-}
-
-func (o *pauseRefreshOutbound) DialUDP(ctx context.Context, src, dst netip.AddrPort) (net.PacketConn, error) {
-	pc, err := o.Outbound.DialUDP(ctx, src, dst)
-	if err != nil {
-		return nil, err
-	}
-	return &pauseRefreshConn{PacketConn: pc, out: o}, nil
-}
-
-type pauseRefreshConn struct {
-	net.PacketConn
-	out   *pauseRefreshOutbound
-	calls atomic.Int32
-}
-
-func (p *pauseRefreshConn) SetDeadline(deadline time.Time) error {
-	if p.calls.Add(1) == 2 { // Pause the first traffic refresh just before the last setter.
-		close(p.out.blocked)
-		<-p.out.resume
-	}
-	err := p.PacketConn.SetDeadline(deadline)
-	p.out.applied <- deadline
-	return err
-}
-
-func TestUDPRefreshCannotOverwriteNewerDeadline(t *testing.T) {
-	proxy, err := socks5.New(socksEndpoint(t, 'R'))
-	if err != nil {
+	cfg := flowrelay.Config{Outbound: proxy, MaxUDPFlows: 1}
+	if err := cfg.SetUDPIdleTimeout(53, 200*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	out := &pauseRefreshOutbound{Outbound: proxy, blocked: make(chan struct{}), resume: make(chan struct{}), applied: make(chan time.Time, 3)}
-	var release sync.Once
-	resume := func() { release.Do(func() { close(out.resume) }) }
-	n := newGuest(t, out)
-	defer resume()
-	c := n.dial(t, false)
-	marker(t, c, 'R') // Both directions can finish writing while the earlier refresh is paused.
-	deadline := time.After(3 * time.Second)
-	next := func() time.Time {
-		t.Helper()
-		select {
-		case d := <-out.applied:
-			return d
-		case <-deadline:
-			t.Fatal("missing UDP deadline update")
-			return time.Time{}
+	n := newGuestConfigured(t, cfg)
+	guest := n.dialPort(t, false, 53)
+	marker(t, guest, 'D')
+	awaitUDPStats(t, n.session, flowrelay.UDPStats{Peak: 1})
+	marker(t, guest, 'D') // The same tuple can use the released slot.
+	awaitUDPStats(t, n.session, flowrelay.UDPStats{Current: 1, Peak: 1})
+}
+
+func TestSOCKSControlDisconnectEndsUDPFlow(t *testing.T) {
+	var network *guestNetwork
+	reported := make(chan error, 1)
+	// Closing the proxy's control TCP while the UDP flow is idle must
+	// wake both pumps immediately, before the configured minute expires.
+	t.Run("upstream_lifetime", func(upstream *testing.T) {
+		proxy, err := socks5.New(socksEndpoint(upstream, 'U'))
+		if err != nil {
+			upstream.Fatal(err)
 		}
+		network = newGuestConfigured(t, flowrelay.Config{
+			Outbound: proxy, MaxUDPFlows: 1, OnError: func(err error) { reported <- err },
+		})
+		marker(upstream, network.dial(t, false), 'U')
+	})
+	if t.Failed() {
+		return
 	}
-	initial := next()
 	select {
-	case <-out.blocked:
-	case <-deadline:
-		t.Fatal("first traffic refresh did not enter")
+	case err := <-reported:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("SOCKS control closed: got %v, want a closed UDP association", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no error after the SOCKS control connection closed")
 	}
-	// Without serialization the other pump applies its newer deadline while
-	// the earlier setter is blocked; releasing the setter then moves it back.
-	var earlier time.Time
-	select {
-	case earlier = <-out.applied:
-		t.Error("second refresh overtook the blocked first refresh")
-	case <-time.After(100 * time.Millisecond):
-	}
-	resume()
-	if earlier.IsZero() {
-		earlier = next()
-	}
-	later := next()
-	if earlier.Before(initial) || later.Before(earlier) {
-		t.Errorf("deadlines regressed: %v, %v, %v", initial, earlier, later)
-	}
+	awaitUDPStats(t, network.session, flowrelay.UDPStats{Peak: 1})
 }

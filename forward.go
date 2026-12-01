@@ -50,12 +50,12 @@ func RelayTCP(ctx context.Context, guest, remote net.Conn) error {
 
 var datagrams = sync.Pool{New: func() any { return new([65535]byte) }}
 
-// ForwardUDP opens one association for one guest tuple. Reads from either
-// direction keep both sides alive; only replies from the original target may
-// be sent to the guest. The caller owns guest and this function owns the
-// association. The default idle timeout is one minute. When invoked with the
-// ServeUDP context, the session's per-port overrides apply. Canceling ctx
-// interrupts blocked I/O.
+// ForwardUDP opens one association for one guest tuple. Successful forwarding
+// in either direction renews the idle timeout. Only replies from the original
+// target may be sent to the guest. After a successful dial, ForwardUDP closes
+// both endpoints on exit. The caller must close guest if setup fails.
+// The default idle timeout is one minute. With the ServeUDP context, the
+// session's per-port overrides apply. Canceling ctx interrupts blocked I/O.
 func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error {
 	src, dst := addresses(guest.ID())
 	remote, err := out.DialUDP(ctx, src, dst)
@@ -68,24 +68,18 @@ func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error 
 	if remote == nil {
 		return errors.New("flowrelay: outbound returned nil UDP association")
 	}
-	defer remote.Close()
-	stop := context.AfterFunc(ctx, func() { guest.Close(); remote.Close() })
-	defer stop()
 	idleTimeout := time.Minute
 	overrides, _ := ctx.Value(udpIdleTimeoutsKey{}).(udpIdleTimeouts)
 	if idle := overrides[dst.Port()]; idle > 0 {
 		idleTimeout = idle
 	}
-	// An earlier refresh must never overwrite a deadline from the other pump.
-	var refreshMu sync.Mutex
-	refresh := func() {
-		refreshMu.Lock()
-		defer refreshMu.Unlock()
-		deadline := time.Now().Add(idleTimeout)
-		_ = guest.SetDeadline(deadline)
-		_ = remote.SetDeadline(deadline)
-	}
-	refresh()
+	flowCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	activity := udpActivity{last: time.Now()}
+	timer := time.NewTimer(idleTimeout)
+	// Replace deadlines left over from setup; the flow timer now owns expiry.
+	_ = guest.SetDeadline(time.Time{})
+	_ = remote.SetDeadline(time.Time{})
 	peer := net.UDPAddrFromAddrPort(dst)
 	send := func() error {
 		buf := datagrams.Get().(*[65535]byte)
@@ -98,7 +92,7 @@ func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error 
 			if _, err = remote.WriteTo(buf[:n], peer); err != nil {
 				return err
 			}
-			refresh()
+			activity.touch()
 		}
 	}
 	receive := func() error {
@@ -115,23 +109,44 @@ func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error 
 			if _, err = guest.Write(buf[:n]); err != nil {
 				return err
 			}
-			refresh()
+			activity.touch()
 		}
 	}
-	// Either a failed control connection or an idle flow releases the other
-	// worker immediately (including a blocked guest read).
-	done := make(chan error, 2)
-	go func() { done <- send() }()
-	go func() { done <- receive() }()
-	first := <-done
+
+	// Latch the first cause before interrupting I/O on the other half. The
+	// coordinator owns the timer; a pump never resets it or closes a peer.
+	finish := func(err error) {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			// An established association's own I/O timeout also ends it normally.
+			err = errUDPIdle
+		}
+		stop(err)
+	}
+	var workers sync.WaitGroup
+	workers.Go(func() { finish(send()) })
+	workers.Go(func() { finish(receive()) })
+	for flowCtx.Err() == nil {
+		select {
+		case <-flowCtx.Done():
+		case <-timer.C:
+			if left := activity.remainingOrExpire(idleTimeout, stop); left > 0 {
+				timer.Reset(left)
+			}
+		}
+	}
+	timer.Stop()
+	// Wake a gonet write even if it was between observing WouldBlock and
+	// registering its waiter when the endpoint closed. No deadlines are set
+	// on the forwarding path.
+	_ = guest.SetDeadline(time.Now())
 	guest.Close()
 	remote.Close()
-	<-done
-	var timeout net.Error
-	if errors.As(first, &timeout) && timeout.Timeout() {
-		return nil
+	workers.Wait()
+	if cause := context.Cause(flowCtx); cause != errUDPIdle {
+		return cause
 	}
-	return first
+	return nil
 }
 
 func samePeer(addr net.Addr, want netip.AddrPort) bool {

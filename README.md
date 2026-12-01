@@ -75,9 +75,9 @@ func startAndroidVPN(ctx context.Context, fd int, out flowrelay.Outbound) (*flow
 
 每个 Session 默认最多同时接纳 1024 条 UDP 流，可在启动时设置 `Config.MaxUDPFlows`。零值选择默认值，负值会使启动失败。额度包括正在建立上游关联的流，也适用于自定义 `ServeUDP`。达到上限时已有流继续转发，新流可在名额释放后重试。`session.UDPStats()` 返回当前占用 `Current`、历史峰值 `Peak` 和因满额拒绝的累计次数 `Rejected`。同一源地址、源端口、目标地址和目标端口上的后续 UDP 数据报可复用现有流。
 
-产品可在 `ServeUDP` 中为单条流创建子 context，再把它传给 `ForwardUDP`。主动取消这个 context 会结束该流的转发。`ServeUDP` 返回并完成流清理后，名额可供新流使用。客户机仅关闭自己的 UDP socket 时，TUN 侧通常没有可以据此立即回收的协议通知。 同样，FlowRelay 空闲回收时，内置转发会解除两端的阻塞 I/O，`ForwardUDP` 正常返回 `nil`。客机应用自己的 UDP 读取仍由它设置的 deadline 控制。
+产品可在 `ServeUDP` 中为单条流创建子 context，再把它传给 `ForwardUDP`。主动取消这个 context 会结束该流的转发。`ServeUDP` 返回并完成流清理后，名额可供新流使用。客户机仅关闭自己的 UDP socket 时，TUN 侧通常没有可以据此立即回收的协议通知。FlowRelay 空闲回收时，内置转发会解除两端的阻塞 I/O，`ForwardUDP` 正常返回 `nil`。客机应用自己的 UDP 读取仍由它设置的 deadline 控制。
 
-`ForwardUDP` 从上游 UDP 关联建立成功时开始计时，所有目的端口默认双向空闲 60 秒后回收。任一方向成功转发数据报都会续期。应用可在启动前调用 `cfg.SetUDPIdleTimeout(port, duration)` 覆盖指定目的端口的空闲时间。传零恢复默认值，负数返回错误。每个 Session 保留自己的设置。直接接管 UDP 收发的自定义处理器管理自己的空闲时间；将收到的 context 传给 `ForwardUDP` 可以使用当前 Session 的策略。
+`ForwardUDP` 从上游 UDP 关联建立成功时开始计时，所有目的端口默认双向空闲 60 秒后回收。每条已建立的流使用一个定时器。任一方向成功转发数据报都会更新最后活动时间，定时器唤醒后根据这个时间决定续期或回收。应用可在启动前调用 `cfg.SetUDPIdleTimeout(port, duration)` 覆盖指定目的端口的空闲时间。传零恢复默认值，负数返回错误。每个 Session 保留自己的设置。直接接管 UDP 收发的自定义处理器管理自己的空闲时间；将收到的 context 传给 `ForwardUDP` 可以使用当前 Session 的策略。
 
 透明 IPv4 Echo 请求可能由本地协议栈应答。验证代理出口时应通过该出口进行实际的 TCP 或 UDP 请求。
 
@@ -100,9 +100,10 @@ SOCKS5 为每条 UDP 关联保留目的地址头与发送缓冲，并发写同�
 ~~~sh
 go test -run '^$' -bench BenchmarkUDPWriteTo -benchmem ./socks5
 go test -run '^$' -bench BenchmarkNativeIngress -benchmem ./device
+go test -run '^$' -bench BenchmarkForwardUDPRoundTrip -benchmem -count=6 .
 ~~~
 
-第二个基准适用于 Windows 和 macOS。这些基准度量内存中的收包或封装过程，整机吞吐和 CPU 需要结合实际网卡、上游和流量分布测量。
+网卡收包基准适用于 Windows 和 macOS。UDP 往返基准使用两个内存 gVisor 协议栈和本地 SOCKS5 代理，分别测量 64 字节、1200 字节报文在单请求和 16 个请求在途时的结果。一次操作包含一个请求和一个回复。整机吞吐和 CPU 需要结合实际网卡、上游和流量分布测量。
 
 gonc-gui 接入时应继续由自己的包装层处理单实例、日志和 DNS 更新。Windows 设备使用 wireguard/tun 的默认适配器类型，创建名由调用者指定；需在已有安装上验证接口识别。原公开 AAR 若另有使用 HTTP 等代理 URL 的调用方，可显式提供对应 Outbound。旧模式的 SOCKS5 拨号也应核对慢代理握手时限。
 

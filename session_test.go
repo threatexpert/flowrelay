@@ -42,12 +42,12 @@ func deliver(frame *stack.PacketBuffer, nic *channel.Endpoint) {
 	nic.InjectInbound(frame.NetworkProtocolNumber, copy)
 }
 
-func newGuest(t *testing.T, out flowrelay.Outbound) *guestNetwork {
+func newGuest(t testing.TB, out flowrelay.Outbound) *guestNetwork {
 	t.Helper()
 	return newGuestConfigured(t, flowrelay.Config{Outbound: out, DeferredTCP: &core.DeferredTCPConfig{}})
 }
 
-func newGuestConfigured(t *testing.T, cfg flowrelay.Config) *guestNetwork {
+func newGuestConfigured(t testing.TB, cfg flowrelay.Config) *guestNetwork {
 	t.Helper()
 	n := &guestNetwork{ingress: channel.New(256, 1500, ""), egress: channel.New(256, 1500, "")}
 	var err error
@@ -82,12 +82,12 @@ func newGuestConfigured(t *testing.T, cfg flowrelay.Config) *guestNetwork {
 	return n
 }
 
-func (n *guestNetwork) dial(t *testing.T, stream bool) net.Conn {
+func (n *guestNetwork) dial(t testing.TB, stream bool) net.Conn {
 	t.Helper()
 	return n.dialPort(t, stream, 443)
 }
 
-func (n *guestNetwork) dialPort(t *testing.T, stream bool, port uint16) net.Conn {
+func (n *guestNetwork) dialPort(t testing.TB, stream bool, port uint16) net.Conn {
 	t.Helper()
 	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 3}), Port: port}
 	if stream {

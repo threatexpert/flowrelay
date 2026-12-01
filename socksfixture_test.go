@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func socksEndpoint(t *testing.T, marker byte) string {
+func socksEndpoint(t testing.TB, marker byte) string {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -92,6 +92,7 @@ func socksEndpoint(t *testing.T, marker byte) string {
 					return
 				}
 				if request[1] == 3 {
+					c.SetDeadline(time.Time{}) // Keep the association open until its owner closes it.
 					io.Copy(io.Discard, c)
 					return
 				}

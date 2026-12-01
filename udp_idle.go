@@ -1,13 +1,40 @@
 package flowrelay
 
 import (
+	"context"
 	"errors"
 	"maps"
+	"sync"
 	"time"
 )
 
 type udpIdleTimeouts map[uint16]time.Duration
 type udpIdleTimeoutsKey struct{}
+
+var errUDPIdle = errors.New("flowrelay: UDP flow timed out")
+
+type udpActivity struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (a *udpActivity) touch() {
+	a.mu.Lock()
+	a.last = time.Now()
+	a.mu.Unlock()
+}
+
+// Serialize the decision to end the flow with successful traffic in either
+// direction. Once stop records expiry, a later touch cannot reopen the flow.
+func (a *udpActivity) remainingOrExpire(timeout time.Duration, stop context.CancelCauseFunc) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if left := time.Until(a.last.Add(timeout)); left > 0 {
+		return left
+	}
+	stop(errUDPIdle)
+	return 0
+}
 
 // SetUDPIdleTimeout sets the idle timeout for a UDP destination port. Zero
 // restores the one-minute default for that port. Negative durations are invalid.
