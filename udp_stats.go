@@ -1,5 +1,13 @@
 package flowrelay
 
+import (
+	"errors"
+	"net"
+)
+
+// ErrUDPFlowLimit means that all UDP flow slots in the session are in use.
+var ErrUDPFlowLimit = errors.New("flowrelay: UDP flow limit reached")
+
 // DefaultMaxUDPFlows is the maximum number of concurrent UDP flows per session
 // when Config.MaxUDPFlows is zero.
 const DefaultMaxUDPFlows = 1024
@@ -18,22 +26,22 @@ func (s *Session) UDPStats() UDPStats {
 	return s.udpStats
 }
 
-func (s *Session) beginUDP() (Outbound, bool) {
+func (s *Session) beginUDP() (Outbound, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || s.ctx.Err() != nil {
-		return nil, false
+		return nil, net.ErrClosed
 	}
 	if s.udpStats.Current >= s.maxUDPFlows {
 		s.udpStats.Rejected++
-		return nil, false
+		return nil, ErrUDPFlowLimit
 	}
 	s.workers.Add(1)
 	s.udpStats.Current++
 	if s.udpStats.Current > s.udpStats.Peak {
 		s.udpStats.Peak = s.udpStats.Current
 	}
-	return s.outbound, true
+	return s.outbound, nil
 }
 
 func (s *Session) endUDP() {

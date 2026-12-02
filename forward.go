@@ -68,11 +68,7 @@ func ForwardUDP(ctx context.Context, guest adapter.UDPConn, out Outbound) error 
 	if remote == nil {
 		return errors.New("flowrelay: outbound returned nil UDP association")
 	}
-	idleTimeout := time.Minute
-	overrides, _ := ctx.Value(udpIdleTimeoutsKey{}).(udpIdleTimeouts)
-	if idle := overrides[dst.Port()]; idle > 0 {
-		idleTimeout = idle
-	}
+	idleTimeout := udpIdleTimeout(ctx, dst.Port())
 	flowCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	activity := udpActivity{last: time.Now()}

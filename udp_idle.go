@@ -13,6 +13,14 @@ type udpIdleTimeoutsKey struct{}
 
 var errUDPIdle = errors.New("flowrelay: UDP flow timed out")
 
+func udpIdleTimeout(ctx context.Context, port uint16) time.Duration {
+	overrides, _ := ctx.Value(udpIdleTimeoutsKey{}).(udpIdleTimeouts)
+	if idle := overrides[port]; idle > 0 {
+		return idle
+	}
+	return time.Minute
+}
+
 type udpActivity struct {
 	mu   sync.Mutex
 	last time.Time

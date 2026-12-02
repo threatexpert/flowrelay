@@ -71,6 +71,51 @@ func startAndroidVPN(ctx context.Context, fd int, out flowrelay.Outbound) (*flow
 - 对于 VMware 网关，可将 gVisor `channel.Endpoint` 作为 Link，继续由应用处理以太网、ARP、DHCP、FakeIP、DNS、HTTP CONNECT 和加密出口。通过 Config.ServeTCP / ServeUDP 可接管已建立的流，使用 `RelayTCP` / `ForwardUDP` 走默认转发。回调应在流处理结束时返回；连接级强制断开使用当次 `guest.Abort`。
 - 给某台 VM 更换整个出口时，先准备好新实例，暂停这台 VM 的入包并停止旧链路的常规发送，再调用旧实例的 `CloseWithReset(flush)`。flush 把队列里的包实际写回虚拟网卡，确保客机收到旧连接的 RST。正常切换应在旧实例的父 context 取消前执行。租约和 FakeIP 表由 VM 会话持有，可以跨实例保留。
 
+### 从应用直接连接 VM 服务
+
+网关应用可以通过已有 Session 直接拨到 VM，无需监听宿主机端口。第一个地址是 VM 能回包的网关内侧 IP，第二个是 VM 的服务地址。
+
+```go
+gateway := netip.MustParseAddr("10.0.0.1")
+target := netip.MustParseAddrPort("10.0.0.2:443")
+
+conn, err := session.DialGuestTCP(ctx, gateway, target)
+if err != nil {
+    return err
+}
+defer conn.Close()
+// 通过 conn.Read 和 conn.Write 与 VM 服务通信。
+```
+
+UDP 调用 `session.DialGuestUDP(ctx, gateway, target)`，返回的 `net.Conn` 每次写入发送一个数据报，每次读取接收一个数据报。两种协议的拨号 context 都只控制连接建立，连接上的 I/O 超时由调用方通过 deadline 设置。关闭 Session 会中断这些连接和在途拨号。每个直拨 UDP socket 占用一条 `MaxUDPFlows` 额度，直到调用方或会话关闭它。可用 `errors.Is(err, flowrelay.ErrUDPFlowLimit)` 判断额度是否已满。
+
+### 将宿主机端口映射到隔离 VM
+
+假设 VM 的 IP 是 `10.0.0.2`，应用网关在 VM 网络里的地址是 `10.0.0.1`。下面在宿主机回环地址上同时监听 TCP 和 UDP 的 8443 端口，两者都映射到 VM 的 443。调用方需要导入 `net/netip`。
+
+```go
+func mapGuest443(ctx context.Context, session *flowrelay.Session) (tcp, udp *flowrelay.PortMapping, err error) {
+    listen := netip.MustParseAddrPort("127.0.0.1:8443")
+    gateway := netip.MustParseAddr("10.0.0.1")
+    target := netip.MustParseAddrPort("10.0.0.2:443")
+
+    tcp, err = session.MapTCP(ctx, listen, gateway, target)
+    if err != nil {
+        return nil, nil, err
+    }
+    udp, err = session.MapUDP(ctx, listen, gateway, target)
+    if err != nil {
+        tcp.Close()
+        return nil, nil, err
+    }
+    return tcp, udp, nil
+}
+```
+
+宿主程序连接 `127.0.0.1:8443` 即可使用对应协议。映射通过该 Session 的 gVisor 栈直达 VM，客机看到的来源是 `10.0.0.1` 和临时端口。对基于以太网的网关，应用需要把包送到 VM，并将 VM 发往这个网关地址的回包交给同一个 Session。客机主动出网仍走已有的 `Outbound`。
+
+监听地址传端口 `0` 可自动选端口，通过映射句柄的 `Addr()` 读取。单独调用句柄的 `Close()` 会释放监听端口，中断该映射的连接并等待清理结束。取消传入的 context 或关闭 Session 也会停止映射。每个 UDP 客户端地址与端口组合各占用一条关联，计入该 Session 的 `MaxUDPFlows` 和 `UDPStats()`。空闲时间使用 VM 目的端口对应的 `SetUDPIdleTimeout` 配置。
+
 ### UDP 容量与诊断
 
 每个 Session 默认最多同时接纳 1024 条 UDP 流，可在启动时设置 `Config.MaxUDPFlows`。零值选择默认值，负值会使启动失败。额度包括正在建立上游关联的流，也适用于自定义 `ServeUDP`。达到上限时已有流继续转发，新流可在名额释放后重试。`session.UDPStats()` 返回当前占用 `Current`、历史峰值 `Peak` 和因满额拒绝的累计次数 `Rejected`。同一源地址、源端口、目标地址和目标端口上的后续 UDP 数据报可复用现有流。

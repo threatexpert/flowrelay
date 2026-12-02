@@ -36,6 +36,9 @@ type Config struct {
 // Engine owns all forwarding callbacks for one gVisor stack.
 type Engine struct {
 	*stack.Stack
+	nic        tcpip.NICID
+	shutdown   context.Context
+	stopGuest  context.CancelFunc
 	cancel     context.CancelFunc
 	mu         sync.Mutex
 	closing    bool
@@ -61,6 +64,7 @@ func (e *Engine) Close() {
 		e.mu.Lock()
 		e.closing = true
 		e.mu.Unlock()
+		e.stopGuest()
 		if e.cancel != nil {
 			e.cancel()
 		}
@@ -120,7 +124,8 @@ func Open(cfg *Config) (_ *Engine, err error) {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 	})
-	e := &Engine{Stack: s, rejectIPv6: cfg.RejectIPv6}
+	shutdown, stopGuest := context.WithCancel(context.Background())
+	e := &Engine{Stack: s, nic: s.NextNICID(), shutdown: shutdown, stopGuest: stopGuest, rejectIPv6: cfg.RejectIPv6}
 	if connector != nil {
 		deferred.Context, e.cancel = context.WithCancel(deferred.Context)
 	}
@@ -147,7 +152,7 @@ func Open(cfg *Config) (_ *Engine, err error) {
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, func(_ stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		return replyToPing(s, pkt)
 	})
-	nic := s.NextNICID()
+	nic := e.nic
 	if e := s.CreateNICWithOptions(nic, cfg.LinkEndpoint, stack.NICOptions{Disabled: true}); e != nil {
 		return nil, fmt.Errorf("create NIC: %s", e)
 	}

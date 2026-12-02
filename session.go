@@ -33,8 +33,9 @@ type Config struct {
 	// Set Disabled for local-first handshakes. Start supplies the session context.
 	DeferredTCP *core.DeferredTCPConfig
 	RejectIPv6  bool
-	// MaxUDPFlows limits simultaneous UDP flows, including pending dials and
-	// custom ServeUDP handlers. Zero uses DefaultMaxUDPFlows. Negative values are invalid.
+	// MaxUDPFlows limits simultaneous UDP flows, including pending dials,
+	// custom ServeUDP handlers, host peers using MapUDP, and DialGuestUDP sockets.
+	// Zero uses DefaultMaxUDPFlows. Negative values are invalid.
 	MaxUDPFlows     int
 	udpIdleTimeouts udpIdleTimeouts
 
@@ -155,6 +156,49 @@ func (s *Session) begin() (Outbound, bool) {
 	return s.outbound, true
 }
 
+// DialGuestTCP connects to a VM service through this session's link using
+// gatewayIP as the source. The caller owns the connection. ctx controls only
+// the handshake; closing the session interrupts pending dials and open sockets.
+func (s *Session) DialGuestTCP(ctx context.Context, gatewayIP netip.Addr, target netip.AddrPort) (net.Conn, error) {
+	if _, ok := s.begin(); !ok {
+		return nil, net.ErrClosed
+	}
+	defer s.workers.Done()
+	return s.stack.DialGuestTCP(ctx, gatewayIP, target)
+}
+
+// DialGuestUDP opens a connected UDP socket to target through this session's
+// link using gatewayIP as the source. Each Write or Read handles one datagram.
+// ctx controls setup. The caller controls I/O deadlines and closes the socket.
+// It counts toward MaxUDPFlows until the caller or session closes it.
+func (s *Session) DialGuestUDP(ctx context.Context, gatewayIP netip.Addr, target netip.AddrPort) (net.Conn, error) {
+	if _, err := s.beginUDP(); err != nil {
+		return nil, err
+	}
+	conn, err := s.stack.DialGuestUDP(ctx, gatewayIP, target)
+	if err != nil {
+		s.endUDP()
+		return nil, err
+	}
+
+	closeConn := sync.OnceValue(func() error {
+		defer s.endUDP()
+		return conn.Close()
+	})
+	stopWatch := context.AfterFunc(s.ctx, func() { closeConn() })
+	return &sessionUDPConn{Conn: conn, close: func() error {
+		stopWatch()
+		return closeConn()
+	}}, nil
+}
+
+type sessionUDPConn struct {
+	net.Conn
+	close func() error
+}
+
+func (c *sessionUDPConn) Close() error { return c.close() }
+
 func (s *Session) report(err error) {
 	if err != nil && s.ctx.Err() == nil && s.onError != nil {
 		s.onError(err)
@@ -231,8 +275,8 @@ func (s *Session) runTCP(guest adapter.TCPConn, remote net.Conn) {
 
 // HandleUDP hands the association to its selected outbound for its full lifetime.
 func (s *Session) HandleUDP(guest adapter.UDPConn) {
-	out, ok := s.beginUDP()
-	if !ok {
+	out, err := s.beginUDP()
+	if err != nil {
 		guest.Close()
 		return
 	}
