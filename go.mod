@@ -1,11 +1,11 @@
 module github.com/threatexpert/flowrelay
 
-go 1.27.1
+go 1.27.3
 
 require (
 	golang.org/x/sys v0.49.0
 	golang.zx2c4.com/wireguard v0.0.0-20261006164505-2631ce99a06f
-	gvisor.dev/gvisor v0.0.0-20261010064756-cd110d9dec04
+	gvisor.dev/gvisor v0.0.0-20261202231735-52739e3c4b11
 )
 
 require (
